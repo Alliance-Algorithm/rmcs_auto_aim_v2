@@ -7,8 +7,11 @@
 namespace rmcs {
 
 struct TrajectorySolution {
+    static constexpr double kDefaultAirResistance = 0.003;
+
     struct Input {
         double v0 { 0. };
+        double air_resistance { kDefaultAirResistance };
         Point3d point;
     } input;
 

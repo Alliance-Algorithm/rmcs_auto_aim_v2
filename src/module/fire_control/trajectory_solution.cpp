@@ -7,14 +7,13 @@ using namespace rmcs;
 
 namespace details {
 
-constexpr auto kMaxIterateCount          = int { 10 };
-constexpr auto kMaxPitchThreold          = double { 80.0 / 57.3 };
-constexpr auto kEstimateDeltaTime        = double { 0.005 };
-constexpr auto kHeightErrorThreold       = double { 0.001 };
-constexpr auto kEstimateTimeOutThreold   = double { 4.0 };
-constexpr auto kMinVelocityX             = double { 0.1 };
-constexpr auto kGravity                  = double { 9.81 };
-constexpr auto kAirResistanceCoefficient = double { 0.003 };
+constexpr auto kMaxIterateCount        = int { 10 };
+constexpr auto kMaxPitchThreold        = double { 80.0 / 57.3 };
+constexpr auto kEstimateDeltaTime      = double { 0.005 };
+constexpr auto kHeightErrorThreold     = double { 0.001 };
+constexpr auto kEstimateTimeOutThreold = double { 4.0 };
+constexpr auto kMinVelocityX           = double { 0.1 };
+constexpr auto kGravity                = double { 9.81 };
 
 constexpr auto estimate(double v0, double pitch, double d, double air_resistance)
     -> std::tuple<double, double> {
@@ -57,14 +56,15 @@ auto TrajectorySolution::solve() const -> std::optional<Output> {
     const auto target_d = std::hypot(input.point.x, input.point.y);
     const auto target_h = input.point.z;
 
-    if (input.v0 <= 0 || target_d <= 0) return std::nullopt;
+    if (input.v0 <= 0 || target_d <= 0 || !std::isfinite(input.air_resistance)
+        || input.air_resistance < 0)
+        return std::nullopt;
 
     const auto yaw = std::atan2(input.point.y, input.point.x);
 
     double pitch = std::atan2(target_h, target_d);
     for (int i = 0; i < details::kMaxIterateCount; ++i) {
-        auto [actual_h, t] =
-            details::estimate(input.v0, pitch, target_d, details::kAirResistanceCoefficient);
+        auto [actual_h, t] = details::estimate(input.v0, pitch, target_d, input.air_resistance);
 
         auto h_error = target_h - actual_h;
         if (std::abs(h_error) < details::kHeightErrorThreold) {

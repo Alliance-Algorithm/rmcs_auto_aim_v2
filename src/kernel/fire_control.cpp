@@ -98,6 +98,9 @@ struct FireController::Impl {
         if (!(config.window_redundancy > 0.0 && config.window_redundancy <= 1.0)) {
             throw std::runtime_error { "FireControllerV2: window_redundancy must be in (0, 1]" };
         }
+        if (!(config.air_resistance >= 0.0) || !std::isfinite(config.air_resistance)) {
+            throw std::runtime_error { "FireControllerV2: air_resistance must be >= 0" };
+        }
 
         config.offset_yaw    = util::deg2rad(config.offset_yaw);
         config.offset_pitch  = util::deg2rad(config.offset_pitch);
@@ -366,8 +369,9 @@ struct FireController::Impl {
                 ff_a                = aimpoint.ff_a;
             }
 
-            solution.input.v0    = config.bullet_speed;
-            solution.input.point = attack;
+            solution.input.v0             = config.bullet_speed;
+            solution.input.air_resistance = config.air_resistance;
+            solution.input.point          = attack;
 
             const auto result = solution.solve();
             if (!result) return std::nullopt;

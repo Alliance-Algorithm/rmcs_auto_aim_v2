@@ -60,8 +60,10 @@ public:
         double noise_y = 1e-4;
         double noise_z = 1e-8;
 
-        double noise_vx = 2e-1;
-        double noise_vy = 2e-1;
+        // TODO: Currently overridden at runtime by tracker.robot.noise_vx/vy (2e-1)
+        // in config/config.yaml; update config/override logic later if needed.
+        double noise_vx = 2e-4;
+        double noise_vy = 2e-4;
         double noise_vz = 1e-8;
 
         double noise_rotation_angle = 1e-3;

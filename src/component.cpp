@@ -198,6 +198,9 @@ public:
         }
 
         if (auto config = util::serialize<FireController::Config>("fire_control", params)) {
+            if (params.contains("fire_control.air_resistance")) {
+                config->air_resistance = params.get_double("fire_control.air_resistance");
+            }
             fire = std::make_unique<FireController>(*config);
         } else {
             throw std::runtime_error { config.error() };

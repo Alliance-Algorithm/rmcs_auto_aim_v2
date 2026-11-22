@@ -16,6 +16,7 @@ public:
     struct Config : util::Serializable {
         double bullet_speed;
         double shoot_delay;
+        double air_resistance = 0.003;
 
         double offset_yaw   = 0.0;
         double offset_pitch = 0.0;
