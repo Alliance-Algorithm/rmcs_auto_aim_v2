@@ -23,6 +23,10 @@ struct FireController::Impl {
     std::int8_t last_idx = -1;
     DeviceId last_device = DeviceId::UNKNOWN;
 
+    enum class TrackMode : std::uint8_t {ALL_AIM, PAIR_AIM, DEGRADED};
+    TrackMode track_mode = TrackMode::ALL_AIM;
+    std::optional<std::uint8_t> pair_parity = std::nullopt;
+    
     Repeat rune_attack_actions {
         Repeat::Action { "idle", config.rune_idle_duration },
         Repeat::Action { "shoot", config.rune_shoot_duration },
@@ -54,13 +58,20 @@ struct FireController::Impl {
     /// @brief 预瞄边界点：来板一侧窗口边界在装甲板轨道上的位置。
     /// 边界角为目标本体角度（与 yaw_angle 同帧），z 与半径取来板实际值。
     static constexpr auto boundary_point(
-        const Point3d& center, const AimPoints& aimpoints, double offset) {
+        const Point3d& center, 
+        const AimPoints& aimpoints, 
+        double offset, 
+        std::optional<std::uint8_t> pair_parity = std::nullopt) {
+
+        if (aimpoints.empty()) return center;
 
         // 来板：与边界同侧且 |delta| 最小的装甲板
         const AimPoint* incoming = nullptr;
 
         auto best = std::numeric_limits<double>::max();
-        for (const auto& armor : aimpoints) {
+        for (std::size_t i = 0; i < aimpoints.size(); ++i) {
+            if (pair_parity && (i % 2 != *pair_parity)) continue;
+            const auto& armor = aimpoints[i];
             const auto delta = util::normalize_angle(yaw_angle(center, armor));
             if (((offset > 0) == (delta > 0)) && std::abs(delta) < best) {
                 best     = std::abs(delta);
@@ -68,10 +79,14 @@ struct FireController::Impl {
             }
         }
 
+        const auto fallback_idx = (pair_parity && *pair_parity < aimpoints.size()) 
+            ? *pair_parity 
+            : std::size_t { 0 };
+
         const auto radius = incoming
             ? std::hypot(incoming->x - center.x, incoming->y - center.y)
-            : std::hypot(aimpoints[0].x - center.x, aimpoints[0].y - center.y);
-        const auto z      = incoming ? incoming->z : center.z;
+            : std::hypot(aimpoints[fallback_idx].x - center.x, aimpoints[fallback_idx].y - center.y);
+        const auto z      = incoming ? incoming->z : aimpoints[fallback_idx].z;
         const auto angle  = std::atan2(-center.y, -center.x) + offset;
 
         return Point3d {
@@ -92,8 +107,23 @@ struct FireController::Impl {
         if (!(config.window_hysteresis >= 0.0 && config.window_hysteresis < 1.0)) {
             throw std::runtime_error { "FireControllerV2: window_hysteresis must be in [0, 1)" };
         }
+        if (!(config.pair_angle_speed >= 0.0)) {
+            throw std::runtime_error { "FireControllerV2: pair_angle_speed must be >= 0" };
+        }
         if (!(config.degraded_angle_speed >= 0.0)) {
             throw std::runtime_error { "FireControllerV2: degraded_angle_speed must be >= 0" };
+        }
+        if (!(config.degraded_angle_speed >= config.pair_angle_speed)) {
+            throw std::runtime_error { "FireControllerV2: degraded_angle_speed must be >= pair_angle_speed" };
+        }
+        if (!(config.mode_speed_hysteresis >= 0.0 && config.mode_speed_hysteresis <= config.pair_angle_speed)) {
+            throw std::runtime_error { "FireControllerV2: mode_speed_hysteresis must be >= 0.0 and <= pair_angle_speed" };
+        }
+        if (config.pair_attack_window <= 0.0) {
+            config.pair_attack_window = config.attack_window;
+        }
+        if (!(config.pair_attack_window > 0.0 && config.pair_attack_window < 180)) {
+            throw std::runtime_error { "FireControllerV2: pair_attack_window must be in (0, 180)" };
         }
         if (!(config.window_redundancy > 0.0 && config.window_redundancy <= 1.0)) {
             throw std::runtime_error { "FireControllerV2: window_redundancy must be in (0, 1]" };
@@ -105,7 +135,7 @@ struct FireController::Impl {
         config.offset_yaw    = util::deg2rad(config.offset_yaw);
         config.offset_pitch  = util::deg2rad(config.offset_pitch);
         config.attack_window = util::deg2rad(config.attack_window);
-
+        config.pair_attack_window = util::deg2rad(config.pair_attack_window);
         shoot_evaluator = std::make_unique<ShootEvaluator>(ShootEvaluator::Config {
             .yaw_tolerance   = config.yaw_tolerance,
             .pitch_tolerance = config.pitch_tolerance,
@@ -113,31 +143,36 @@ struct FireController::Impl {
     }
 
     /// @brief 锯齿波动态攻击窗口计算。
-    /// 将四板目标的 Yaw 跟踪信号建模为锯齿波：每块装甲板扫过视野时 Yaw 近似线性变化，
-    /// 切换板时瞬时跳变。在云台最大速度和最大加速度约束下计算匀速跟踪段窗口。
-    /// 若目标角速度超过 degraded_angle_speed，则判定为退化，下游改为瞄准中心，
-    /// 并按装甲板扫过弹道射线决定是否发弹。
-    ///
+    /// 根据当前跟踪档位计算云台最大速度和最大加速度约束下的可稳定跟踪窗口：
+    /// - ALL_AIM（四板模式）：按 90° 周期锯齿波建模，以 45° 为参考半角计算，
+    ///   经几何反解转为目标本体角度半幅；
+    /// - PAIR_AIM（对立双板模式）：按 180° 周期与 pair_attack_window 计算过窗速度
+    ///   及含刹车的折返时间，返回剩余可跟踪的目标本体角度半幅。
     /// 预瞄时间采用时间最优的 bang-bang（加速度主导）或梯形曲线（速度饱和）建模。
-    /// 跟踪角速度阈值由云台视角的装甲板轨道真实角跨度计算：2·arcsin(r·sin45°/L)。
+    /// 退化判定（DEGRADED）由 evaluate_armor() 中的三档迟滞逻辑统一接管。
     ///
-    /// 返回值经几何反解转为目标本体角度半幅，与 yaw_angle() 的 delta 同帧。
+    /// 返回值为目标本体角度半幅 (rad)，与 yaw_angle() 的 delta 同帧。
     ///
     /// @param  trackable  跟踪目标
     /// @return 目标本体角度半幅 (rad)，供下游与配置窗口取 min 夹紧；
-    ///         inf 表示不限制窗口，NaN 表示退化（下游改为瞄准中心）
+    ///         inf 表示不限制窗口
     auto get_attack_window(const Trackable& trackable) const -> double {
         constexpr auto kUnlimited = std::numeric_limits<double>::infinity();
-        constexpr auto kDegraded  = std::numeric_limits<double>::quiet_NaN();
 
         const auto omega = std::abs(trackable.get_rotation_speed());
+
+        const auto is_pair = (track_mode == TrackMode::PAIR_AIM);
+
+        const auto armor_idx = is_pair
+        ? pair_parity.value_or(0) 
+        : std::size_t { 0 };
+
+        const auto ref_half_angle = is_pair 
+        ? (config.pair_attack_window * 0.5)
+        : (std::numbers::pi / 4.0);
+
         if (omega < 1e-1) {
             return kUnlimited;
-        }
-
-        // 退化判定：目标角速度超过配置阈值
-        if (omega > config.degraded_angle_speed) {
-            return kDegraded;
         }
 
         if (state.max_yaw_vel <= 0.0 || state.max_yaw_acc <= 0.0) {
@@ -146,36 +181,50 @@ struct FireController::Impl {
 
         const auto center = trackable.get_direction();
 
-        // 几何模型：云台-目标中心-装甲板中心，夹角 45°
+        // 几何模型：云台-目标中心-装甲板中心，夹角为 ref_half_angle
         auto radius   = double { };
         auto distance = double { };
         auto stroke   = double { };
         {
             const auto aimpoints = trackable.get_aimpoints();
+            if (armor_idx >= aimpoints.size()) {
+                return kUnlimited;
+            }
 
-            radius   = std::hypot(aimpoints[0].x - center.x, aimpoints[0].y - center.y);
+            radius   = std::hypot(aimpoints[armor_idx].x - center.x, aimpoints[armor_idx].y - center.y);
             distance = std::hypot(center.x, center.y);
 
             if (radius <= 0.0 || distance <= 0.0) {
                 return kUnlimited;
             }
 
-            constexpr auto kHalfAngle = std::numbers::pi / 4.0;
-
             const auto L = std::sqrt(distance * distance + radius * radius
-                - 2.0 * distance * radius * std::cos(kHalfAngle));
-            const auto A = std::asin(radius * std::sin(kHalfAngle) / L);
+                - 2.0 * distance * radius * std::cos(ref_half_angle));
+            if (L <= 1e-6) {
+                return kUnlimited;
+            }
+            const auto A = std::asin(std::clamp(radius * std::sin(ref_half_angle) / L, -1.0, 1.0));
 
             stroke = 2.0 * A;
         }
 
-        // 锯齿波参数
-        const auto cycle_time = std::numbers::pi / (2.0 * omega);
-        const auto v_track    = stroke / cycle_time;
+        // 锯齿波参数：v_track = A * omega / ref_half_angle
+        const auto v_track = (stroke * 0.5 * omega) / ref_half_angle;
 
         const auto v_max = state.max_yaw_vel * config.window_redundancy;
         const auto a_max = state.max_yaw_acc * config.window_redundancy;
 
+        if (is_pair) {
+            if (v_track >= v_max) return 0.0;
+
+            const auto t_brake  = v_track / a_max;
+            const auto s_return = stroke + 0.5 * v_track * t_brake;
+            const auto t_move   = (s_return <= (v_max * v_max) / a_max)
+                ? (2.0 * std::sqrt(s_return / a_max))
+                : (s_return / v_max + v_max / a_max);
+
+            return std::max(0.0, (std::numbers::pi - omega * (t_brake + t_move)) * 0.5);
+        }
         // 预瞄时间计算
         auto stable_window = double { };
         {
@@ -222,6 +271,8 @@ struct FireController::Impl {
         if (use_pre_aim && trackable.id() != last_device) {
             last_device = trackable.id();
             last_idx    = -1;
+            track_mode = TrackMode::ALL_AIM;
+            pair_parity.reset();
         }
 
         // 窗口计算
@@ -230,16 +281,59 @@ struct FireController::Impl {
         if (use_pre_aim) {
             auto dynamic_window = std::numeric_limits<double>::infinity();
             if (aimpoints.size() == 4) {
-                dynamic_window = get_attack_window(trackable);
-
+                if (track_mode != TrackMode::DEGRADED
+                    && std::abs(omega) >= config.degraded_angle_speed) {
+                    last_idx   = -1;
+                    track_mode = TrackMode::DEGRADED;
+                    pair_parity.reset();
+                } else if (track_mode != TrackMode::ALL_AIM
+                    && std::abs(omega) <= config.pair_angle_speed - config.mode_speed_hysteresis) {
+                    track_mode = TrackMode::ALL_AIM;
+                    pair_parity.reset();
+                } else if ((track_mode == TrackMode::ALL_AIM
+                               && std::abs(omega) > config.pair_angle_speed)
+                    || (track_mode == TrackMode::DEGRADED
+                        && std::abs(omega)
+                            < config.degraded_angle_speed - config.mode_speed_hysteresis)) {
+                    track_mode = TrackMode::PAIR_AIM;
+                }
                 // 退化：直接返回哨兵值，由 aim() 瞄准中心
-                if (std::isnan(dynamic_window)) {
-                    last_idx = -1;
+                if (track_mode == TrackMode::DEGRADED) {
                     return { std::numeric_limits<std::int8_t>::max(), 0.0 };
                 }
+
+                const auto select_pair_parity = [&]() -> std::uint8_t {
+                    if (last_idx >= 0 && last_idx < static_cast<std::int8_t>(aimpoints.size())) {
+                        return static_cast<std::uint8_t>(last_idx % 2);
+                    }
+                    const auto center = trackable.get_direction();
+                    auto best_i       = std::size_t { 0 };
+                    auto best_delta   = std::numeric_limits<double>::max();
+                    for (std::size_t i = 0; i < aimpoints.size(); ++i) {
+                        const auto abs_delta =
+                            std::abs(util::normalize_angle(yaw_angle(center, aimpoints[i])));
+                        if (abs_delta < best_delta) {
+                            best_delta = abs_delta;
+                            best_i     = i;
+                        }
+                    }
+                    return static_cast<std::uint8_t>(best_i % 2);
+                };
+                if (track_mode == TrackMode::PAIR_AIM && !pair_parity) {
+                    pair_parity = select_pair_parity();
+                }
+                dynamic_window = get_attack_window(trackable);
+            } else {
+                track_mode = TrackMode::ALL_AIM;
+                pair_parity.reset();
             }
-            half_window = std::min(config.attack_window / 2, dynamic_window);
+            if(track_mode == TrackMode::ALL_AIM)
+                half_window = std::min(config.attack_window / 2, dynamic_window);
+            else if (track_mode == TrackMode::PAIR_AIM)
+                half_window = std::min(config.pair_attack_window / 2, dynamic_window);
         } else {
+            track_mode = TrackMode::ALL_AIM;
+            pair_parity.reset(); 
             half_window = config.attack_window / 2;
         }
 
@@ -253,7 +347,8 @@ struct FireController::Impl {
         if (use_pre_aim && last_idx >= 0 && last_idx < length) {
             const auto delta =
                 util::normalize_angle(yaw_angle(trackable.get_direction(), aimpoints[last_idx]));
-            if (std::abs(delta) <= exit_window) {
+            if (std::abs(delta) <= exit_window 
+                && (!pair_parity || (last_idx % 2 == *pair_parity))) {
                 return { last_idx, 0.0 };
             }
         }
@@ -261,7 +356,9 @@ struct FireController::Impl {
         auto best_index = std::optional<std::int8_t> { };
         auto best_delta = std::numeric_limits<double>::max();
 
+        
         for (auto i = std::size_t { 0 }; i < aimpoints.size(); ++i) {
+            if (pair_parity && (i % 2 != *pair_parity)) continue;
             const auto delta =
                 util::normalize_angle(yaw_angle(trackable.get_direction(), aimpoints[i]));
             const auto abs_delta = std::abs(delta);
@@ -280,7 +377,7 @@ struct FireController::Impl {
         // 预瞄：窗口内无板，瞄准来板一侧的窗口边界，减少云台跟踪量
         if (use_pre_aim) {
             last_idx            = -1;
-            const auto boundary = (omega < 0) ? +half_window : -half_window;
+            const auto boundary = (omega < 0) ? +enter_window : -enter_window;
             return { std::numeric_limits<std::int8_t>::min(), boundary };
         }
         return { -1, 0.0 };
@@ -327,6 +424,10 @@ struct FireController::Impl {
             auto future = trackable.clone();
             future->jump_into(fly_time + increment);
             if (trackable.id() == DeviceId::RUNE) {
+                last_device = DeviceId::RUNE;
+                last_idx    = -1;
+                track_mode  = TrackMode::ALL_AIM;
+                pair_parity.reset();
                 std::tie(aim_selected, pre_aim) = evaluate_blade(*future);
             } else {
                 std::tie(aim_selected, pre_aim_offset) = evaluate_armor(*future);
@@ -361,7 +462,7 @@ struct FireController::Impl {
                 aimpoints = clone->get_aimpoints();
                 attack    = center;
             } else if (aim_boundary) {
-                attack = boundary_point(center, clone->get_aimpoints(), pre_aim_offset);
+                attack = boundary_point(center, clone->get_aimpoints(), pre_aim_offset, pair_parity);
             } else {
                 const auto aimpoint = clone->get_aimpoints()[aim_selected];
                 attack              = aimpoint;
@@ -389,30 +490,32 @@ struct FireController::Impl {
         yaw   = yaw + config.offset_yaw;
         pitch = pitch + config.offset_pitch;
 
-        // 退化发射评估：任一装甲板扫过弹道射线（横向偏移不超过板半宽）即允许发弹
-        const auto armor_on_ray = [&](const Point3d& center, const AimPoints& aimpoints) {
-            const auto center_distance = std::hypot(center.x, center.y);
-            if (center_distance <= 1e-6) return false;
+        // 退化发射评估：检查实际枪口射线是否扫中朝向我方的装甲板
+        const auto armor_on_ray =
+            [&](const Point3d& center, const AimPoints& aimpoints, double yaw_err) {
 
-            return std::ranges::any_of(aimpoints, [&](const AimPoint& armor) {
-                // 排除背面板：仅当装甲板位于朝向云台一侧
-                if (std::abs(yaw_angle(center, armor)) >= std::numbers::pi / 2.0) {
-                    return false;
-                }
+                const auto center_distance = std::hypot(center.x, center.y);
+                if (center_distance <= 1e-6) return false;
 
-                // 板心到过中心射线的垂直距离（XY 平面）
-                const auto offset =
-                    std::abs(armor.x * center.y - armor.y * center.x) / center_distance;
-                return offset <= config.yaw_tolerance;
-            });
-        };
+                return std::ranges::any_of(aimpoints, [&](const AimPoint& armor) {
+                    // 排除背面板：仅当装甲板位于朝向云台一侧
+                    if (std::abs(yaw_angle(center, armor)) >= std::numbers::pi / 2.0) {
+                        return false;
+                    }
+
+                    // 板心相对中心射线的带符号横向偏移
+                    const auto armor_lateral =
+                        (center.x * armor.y - center.y * armor.x) / center_distance;
+                    const auto armor_distance = std::hypot(armor.x, armor.y);
+                    const auto gimbal_lateral = armor_distance * std::sin(yaw_err);
+                    return std::abs(armor_lateral - gimbal_lateral) <= config.yaw_tolerance;
+                });
+            };
 
         // 射击评估
         auto should_shoot = true;
         /*  */ if (trackable.id() == DeviceId::RUNE) {
             should_shoot = !degraded && !pre_aim;
-        } else if (degraded) {
-            should_shoot = armor_on_ray(center, aimpoints);
         } else {
             const auto cmd = ShootEvaluator::Command {
                 .yaw    = yaw,
@@ -420,7 +523,11 @@ struct FireController::Impl {
                 .center = center,
                 .armor  = attack,
             };
-            if (pre_aim && !config.attack_preaim) {
+            if (degraded) {
+                const auto yaw_err = util::normalize_angle(state.yaw - yaw);
+                should_shoot       = shoot_evaluator->evaluate(cmd, state.yaw, state.pitch)
+                    && armor_on_ray(center, aimpoints, yaw_err);
+            } else if (pre_aim && (!config.attack_preaim || track_mode == TrackMode::PAIR_AIM)) {
                 should_shoot = false;
             } else {
                 should_shoot = shoot_evaluator->evaluate(cmd, state.yaw, state.pitch);

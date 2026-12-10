@@ -114,6 +114,9 @@ auto_aim_component:
       # 那就调小一点
       shoot_delay: 0.04 # s
 
+      # 弹丸空气阻力系数 (m^-1)，17mm 默认 0.003，42mm 约 0.008
+      air_resistance: 0.003 # m^-1
+
       # 如想要向左调整弹道，增加 offset_yaw
       offset_yaw: 0.0 # degree
       # 如想要向下调整弹道，增加 offset_pitch
@@ -124,9 +127,18 @@ auto_aim_component:
       # 超过此阈值则不被认为可以射击
       attack_window: 120.0 # degree (total window)
 
+      # 对立双板模式总射击窗口；<= 0 表示沿用 attack_window
+      pair_attack_window: 0.0 # degree (total window, <= 0 表示沿用 attack_window)
+
+      # rad/s，目标角速度超过进入对立双板模式
+      pair_angle_speed: 4.5 # rad/s
+
       # rad/s，目标角速度超过则退化为云台静止，瞄准旋转中心，按装
       # 甲板是否与射线相交来判断是否发弹
       degraded_angle_speed: 12.0
+
+      # 模式切换转速迟滞带宽，退档阈值 = 进档阈值 - hysteresis
+      mode_speed_hysteresis: 0.5 # rad/s
 
       # 最佳射击窗口冗余系数，云台最大速度/加速度乘以该系数后再
       # 计算可稳定跟踪的射击窗口，0.8 表示按 80% 能力留出冗余

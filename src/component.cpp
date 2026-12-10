@@ -14,6 +14,7 @@
 #include <eigen3/Eigen/Geometry>
 #include <rmcs_executor/component.hpp>
 #include <rmcs_msgs/camera_frame.hpp>
+#include <rmcs_msgs/imu_snapshot.hpp>
 #include <rmcs_msgs/mouse.hpp>
 #include <rmcs_msgs/rmcs_msgs.hpp>
 #include <rmcs_msgs/robot_id.hpp>
@@ -39,6 +40,9 @@ private:
     DeviceIds track_ids = DeviceIds::Full();
 
     std::optional<rmcs_msgs::RobotId> dangerous_fallback { };
+    bool has_logged_robot_id          = false;
+    bool last_used_dangerous_fallback = false;
+    rmcs_msgs::RobotId last_robot_id  = rmcs_msgs::RobotId::UNKNOWN;
 
     struct GimbalState {
         Timestamp timestamp;
@@ -47,6 +51,21 @@ private:
         Eigen::Vector3d gyro_body      = Eigen::Vector3d::Zero();
     } gimbal;
     std::mutex gimbal_mutex;
+
+    struct LiveImuState {
+        bool valid                     = false;
+        Eigen::Quaterniond orientation = Eigen::Quaterniond::Identity();
+    } live_imu;
+    std::mutex live_imu_mutex;
+
+    EventInputInterface<rmcs_msgs::ImuSnapshot> imu_snapshot {
+        [this](const rmcs_msgs::ImuSnapshot& snapshot) {
+            if (!snapshot.orientation.coeffs().allFinite()) return;
+            std::lock_guard lock { live_imu_mutex };
+            live_imu.orientation = snapshot.orientation;
+            live_imu.valid       = true;
+        },
+    };
 
     EventInputInterface<std::shared_ptr<const rmcs_msgs::CameraFrame>> camera_frame {
         [this](const std::shared_ptr<const rmcs_msgs::CameraFrame>& frame) {
@@ -125,6 +144,7 @@ public:
             "/rmcs_navigation/track_building_only", navigation_track_building_only, false);
 
         context_component->register_input("/gimbal/auto_aim/camera_frame", camera_frame, false);
+        context_component->register_input("/gimbal/auto_aim/imu_snapshot", imu_snapshot, false);
         context_component->register_input("/referee/id", robot_id, false);
         context_component->register_input("/remote/switch/right", rswitch, false);
         context_component->register_input("/remote/switch/left", lswitch, false);
@@ -168,7 +188,9 @@ public:
             if (!value.empty() && !dangerous_fallback) {
                 rclcpp.warn("dangerous_fallback '{}' 无法识别，已忽略", value);
             } else if (dangerous_fallback) {
-                rclcpp.warn("注意，RobotId 已 Fallback 为 {}", *dangerous_fallback);
+                rclcpp.warn(
+                    "已配置 dangerous_fallback 为 {}",
+                    *dangerous_fallback);
             }
         }
 
@@ -198,9 +220,7 @@ public:
         }
 
         if (auto config = util::serialize<FireController::Config>("fire_control", params)) {
-            if (params.contains("fire_control.air_resistance")) {
-                config->air_resistance = params.get_double("fire_control.air_resistance");
-            }
+            
             fire = std::make_unique<FireController>(*config);
         } else {
             throw std::runtime_error { config.error() };
@@ -226,8 +246,7 @@ public:
     auto before_updating() -> void override {
         using namespace rmcs_msgs;
         if (!robot_id.ready()) {
-            robot_id.make_and_bind_directly(
-                dangerous_fallback.value_or(RobotId { RobotId::UNKNOWN }));
+            robot_id.make_and_bind_directly(RobotId { RobotId::UNKNOWN });
         }
     }
 
@@ -281,6 +300,33 @@ public:
         const auto shoot_intent =
             (mouse.ready() && mouse->left) || (lswitch.ready() && *lswitch == Switch::DOWN);
 
+        const auto referee_id    = *robot_id;
+        const auto used_fallback = (referee_id == RobotId::UNKNOWN) && dangerous_fallback.has_value();
+        const auto effective_id  = used_fallback ? *dangerous_fallback : referee_id;
+
+        if (!has_logged_robot_id
+            || static_cast<std::uint8_t>(effective_id) != static_cast<std::uint8_t>(last_robot_id)
+            || used_fallback != last_used_dangerous_fallback) {
+            has_logged_robot_id          = true;
+            last_robot_id                = effective_id;
+            last_used_dangerous_fallback = used_fallback;
+
+            const auto source = used_fallback
+                ? "dangerous_fallback"
+                : (referee_id != RobotId::UNKNOWN ? "referee" : "none");
+            const auto target_color = (effective_id == RobotId::UNKNOWN)
+                ? "tracker.fallback_color"
+                : (effective_id.color() == RobotColor::RED ? "BLUE" : "RED");
+
+            if (used_fallback) {
+                rclcpp.warn("当前 RobotId: {} (来源: {}, 瞄准目标颜色: {})", effective_id, source,
+                    target_color);
+            } else {
+                rclcpp.info("当前 RobotId: {} (来源: {}, 瞄准目标颜色: {})", effective_id, source,
+                    target_color);
+            }
+        }
+
         auto_aim.with_context([=, this](AutoAim::Context& ctx) {
             ctx.track_intent = track_intent;
             if (enable_rune) {
@@ -300,7 +346,7 @@ public:
             ctx.max_yaw_vel = std::max(max_yaw_vel, ctx.max_yaw_vel);
             ctx.max_yaw_acc = std::max(max_yaw_acc, ctx.max_yaw_acc);
 
-            ctx.id = *robot_id;
+            ctx.id = effective_id;
 
             const auto track_building =
                 navigation_track_building_only.ready() && *navigation_track_building_only;
@@ -331,7 +377,12 @@ public:
         }
 
         if (current_trackable) {
-            const auto dir = gimbal_q * Eigen::Vector3d::UnitX();
+            auto fire_q = gimbal_q;{
+                std::lock_guard lock { live_imu_mutex };
+                if (live_imu.valid) {
+                    fire_q = live_imu.orientation;}}
+                    
+            const auto dir = fire_q * Eigen::Vector3d::UnitX();
             fire->update({
                 .timestamp   = now,
                 .yaw         = std::atan2(+dir.y(), dir.x()),

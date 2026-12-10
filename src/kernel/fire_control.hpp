@@ -22,8 +22,11 @@ public:
         double offset_pitch = 0.0;
 
         double attack_window = 40.0;
+        double pair_attack_window = 0.0;
 
+        double pair_angle_speed = 4.5;
         double degraded_angle_speed = 12.0;
+        double mode_speed_hysteresis = 0.5;
 
         double window_redundancy = 0.8;
         double window_hysteresis = 0.2;
@@ -35,14 +38,19 @@ public:
         double rune_idle_duration;
         double rune_shoot_duration;
 
+
         static constexpr std::tuple metas {
             // clang-format off
             &Config::bullet_speed, "bullet_speed",
             &Config::shoot_delay, "shoot_delay",
+            &Config::air_resistance, "air_resistance",
             &Config::offset_yaw, "offset_yaw",
             &Config::offset_pitch, "offset_pitch",
             &Config::attack_window, "attack_window",
+            &Config::pair_attack_window, "pair_attack_window",
+            &Config::pair_angle_speed, "pair_angle_speed",
             &Config::degraded_angle_speed, "degraded_angle_speed",
+            &Config::mode_speed_hysteresis, "mode_speed_hysteresis",
             &Config::window_redundancy, "window_redundancy",
             &Config::window_hysteresis, "window_hysteresis",
             &Config::yaw_tolerance, "yaw_tolerance",
