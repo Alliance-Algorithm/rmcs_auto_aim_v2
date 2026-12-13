@@ -42,17 +42,17 @@ public:
         double noise_pixel = 5.0;
 
         // 可见性角度阈值（度）
-        double view_full_max = 70.0;
+        double view_full_max = 75.0;
         double view_part_max = 90.0;
 
         // 门禁
-        double gate_chi2_per_dim    = 10.0;
-        double center_jump_near     = 0.10;
-        double center_jump_far      = 0.20;
+        double gate_chi2_per_dim    = 7.5;
+        double center_jump_near     = 0.25;
+        double center_jump_far      = 0.40;
         double center_jump_range    = 5.0;
         double plate_switch_yaw_min = 50.0;
-        double speed_ratio_min      = 0.5;
-        double speed_ratio_max      = 1.5;
+        double speed_ratio_min      = 0.70;
+        double speed_ratio_max      = 1.30;
         double bar_gate_px          = 6.0;
 
         // 代价与多假设打分
@@ -62,10 +62,10 @@ public:
         double score_decay  = 0.98;
 
         // 剪枝
-        double prune_score             = 30.0;
-        std::int64_t prune_frames      = 5;
-        std::int64_t prune_min_updates = 15;
-        double prune_min_elapsed       = 0.5;
+        double prune_score             = 20.0;
+        std::int64_t prune_frames      = 3;
+        std::int64_t prune_min_updates = 12;
+        double prune_min_elapsed       = 0.25;
 
         // 收敛与发散
         bool converge_unique_mode         = true;
@@ -76,7 +76,7 @@ public:
         double timeout_correct            = 0.5;
 
         // 初始化
-        double init_max_error_px   = 8.0;
+        double init_max_error_px   = 5.0;
         std::int64_t init_gn_iters = 10;
         double init_gn_damping     = 1.0e-3;
 
