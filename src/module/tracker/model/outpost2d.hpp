@@ -3,6 +3,9 @@
 #include "utility/pimpl.hpp"
 #include "utility/robot/armor.hpp"
 
+#include <cstdint>
+#include <span>
+
 namespace rmcs {
 
 class Outpost2dModel {
@@ -10,14 +13,14 @@ class Outpost2dModel {
 
 public:
     struct State {
-        // 前哨站旋转中心在世界坐标系下的位置
-        double x;
-        double y;
-        double z;
+        // 前哨站旋转中心在世界坐标系下的位置（z 为参考板高度）
+        double x = 0.0;
+        double y = 0.0;
+        double z = 0.0;
 
         // 以参考装甲板朝向为基准的角速度与 yaw 角
-        double rotation_speed;
-        double rotation_angle;
+        double rotation_speed = 0.0;
+        double rotation_angle = 0.0;
 
         std::uint8_t index = 0;
 
@@ -29,48 +32,67 @@ public:
     };
 
     struct Config {
-        /// @brief 过程噪声 (Q) - 决定对物理模型的信任度
-        /// @note 前哨站中心在场地上是绝对静止的，这两个值应尽可能小
+        // 过程噪声 (Q)
+        double noise_xy    = 1.0e-5;
+        double noise_z     = 1.0e-5;
+        double noise_speed = 1.0e-3;
+        double noise_angle = 1.0e-3;
 
-        // 中心点 XY 轴漂移噪声
-        double process_noise_xy = 1e-6;
+        // 观测噪声（像素标准差，R = noise_pixel^2 * I）
+        double noise_pixel = 5.0;
 
-        // 中心点 Z 轴（高度）漂移噪声
-        double process_noise_z = 1e-5;
+        // 可见性角度阈值（度）
+        double view_full_max = 75.0;
+        double view_part_max = 90.0;
 
-        /// @note 增大 speed 会加速转速收敛速度（减小跟踪滞后），但过大会导致速度曲线随视觉高频抖动
-
-        // 转速变化（角速度）噪声
-        double process_noise_speed = 1e-4;
-
-        // 角度积分累积噪声
-        double process_noise_angle = 1e-4;
-
-        /// @brief 观测噪声 (R) - 决定对视觉/PnP 数据的信任度（单位：米 / 弧度）
-        /// @note 增大以下各值，会加大对历史轨迹的滤波平滑效果，降低对单帧视觉跳变的敏感度
-
-        // 视觉解算出的中心 XY 轴误差
-        double observation_noise_xy = 0.005;
-
-        // 视觉解算出的中心 Z 轴误差
-        double observation_noise_z = 0.01;
-
-        // 视觉解算出的装甲板朝向(Yaw)误差
-        double observation_noise_yaw = 0.01;
-
-        /// @brief 切板检测判定阈值
-        /// @note 三块装甲板夹角 120°，考虑到观测的局限，建议设在 50.0 ~ 80.0 度之间
-
-        // 触发切板判定的最小 Yaw 角跳变（度）
+        // 门禁
+        double gate_chi2_per_dim    = 7.5;
+        double center_jump_near     = 0.25;
+        double center_jump_far      = 0.40;
+        double center_jump_range    = 5.0;
         double plate_switch_yaw_min = 50.0;
+        double speed_ratio_min      = 0.70;
+        double speed_ratio_max      = 1.30;
+        double bar_gate_px          = 6.0;
+
+        // 代价与多假设打分
+        double cost_miss    = 2.0;
+        double cost_clutter = 22.0;
+        double cost_cap     = 8.0;
+        double score_decay  = 0.98;
+
+        // 剪枝
+        double prune_score             = 20.0;
+        std::int64_t prune_frames      = 3;
+        std::int64_t prune_min_updates = 12;
+        double prune_min_elapsed       = 0.25;
+
+        // 收敛与发散
+        bool converge_unique_mode         = true;
+        std::int64_t converge_min_updates = 10;
+        double converge_min_elapsed       = 0.2;
+        double converge_max_cov_xy        = 0.01;
+        double converge_max_cov_angle     = 0.01;
+        double timeout_correct            = 0.5;
+
+        // 初始化
+        double init_max_error_px   = 5.0;
+        std::int64_t init_gn_iters = 10;
+        double init_gn_damping     = 1.0e-3;
+
+        // 初始协方差对角线
+        double init_cov_xy    = 1.0;
+        double init_cov_z     = 0.04;
+        double init_cov_speed = 0.04;
+        double init_cov_angle = 0.4;
     };
+
     struct Addition {
         struct Tracked {
             int lightbar_id;
             Point2d point;
         };
         std::vector<Tracked> tracked;
-
         std::array<Armor2d, 3> armors;
     };
 
@@ -79,21 +101,14 @@ public:
     auto update_camera(std::array<double, 9>, std::array<double, 5>) noexcept -> void;
     auto update_transform(const Transform&) noexcept -> void;
 
-    auto init(const Armor2d& armor) noexcept -> bool;
+    auto init(std::span<const Armor2d> armors) noexcept -> bool;
     auto predict(double dt) noexcept -> void;
-    auto correct(const Armor2d& armor,std::span<const Lightbar2d>) noexcept -> void;
+    auto correct(std::span<const Armor2d> armors, std::span<const Lightbar2d> lightbars) noexcept
+        -> void;
 
-    // 前哨站的状态向量内容喵，参考点为构造时从传入的那块
-    auto state() noexcept -> State;
-
-    // 所有前哨站的装甲板，按照从高到低的顺序排列
-    // 也就是说，0 是最高的那块
+    auto state() const noexcept -> State;
     auto full() const -> std::array<Armor3d, 3>;
-
-    // 当前正在观测的那块装甲板（即上一个 correct 的装甲板）
-    // 注意纯预测不会改变 current 返回的装甲板，即使预测后准
-    // 备返回的装甲板在前哨站背面
-    auto current() const -> Armor2d;
+    auto current() const -> std::optional<Armor3d>;
     auto addition() const -> const Addition&;
 
     auto converge() const -> bool;

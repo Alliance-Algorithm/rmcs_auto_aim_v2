@@ -18,13 +18,11 @@ struct Tracker::Impl {
     struct Config : Serializable {
         std::string fallback_color = "RED";
         double timeout_seconds     = 1.5;
-        double image_margin        = 20.0;
 
         static constexpr std::tuple metas {
             // clang-format off
             &Config::fallback_color, "fallback_color",
             &Config::timeout_seconds, "timeout_seconds",
-            &Config::image_margin, "image_margin",
             // clang-format on
         };
     } config;
@@ -48,14 +46,36 @@ struct Tracker::Impl {
     struct OutpostConfig : Outpost2dModel::Config, Serializable {
         static constexpr std::tuple metas {
             // clang-format off
-            &OutpostConfig::process_noise_xy, "process_noise_xy",
-            &OutpostConfig::process_noise_z, "process_noise_z",
-            &OutpostConfig::process_noise_speed, "process_noise_speed",
-            &OutpostConfig::process_noise_angle, "process_noise_angle",
-            &OutpostConfig::observation_noise_xy, "observation_noise_xy",
-            &OutpostConfig::observation_noise_z, "observation_noise_z",
-            &OutpostConfig::observation_noise_yaw, "observation_noise_yaw",
+            &OutpostConfig::noise_xy, "noise_xy",
+            &OutpostConfig::noise_z, "noise_z",
+            &OutpostConfig::noise_speed, "noise_speed",
+            &OutpostConfig::noise_angle, "noise_angle",
+            &OutpostConfig::noise_pixel, "noise_pixel",
+            &OutpostConfig::view_full_max, "view_full_max",
+            &OutpostConfig::view_part_max, "view_part_max",
+            &OutpostConfig::gate_chi2_per_dim, "gate_chi2_per_dim",
+            &OutpostConfig::center_jump_near, "center_jump_near",
+            &OutpostConfig::center_jump_far, "center_jump_far",
+            &OutpostConfig::center_jump_range, "center_jump_range",
             &OutpostConfig::plate_switch_yaw_min, "plate_switch_yaw_min",
+            &OutpostConfig::speed_ratio_min, "speed_ratio_min",
+            &OutpostConfig::speed_ratio_max, "speed_ratio_max",
+            &OutpostConfig::bar_gate_px, "bar_gate_px",
+            &OutpostConfig::cost_miss, "cost_miss",
+            &OutpostConfig::cost_clutter, "cost_clutter",
+            &OutpostConfig::cost_cap, "cost_cap",
+            &OutpostConfig::score_decay, "score_decay",
+            &OutpostConfig::prune_score, "prune_score",
+            &OutpostConfig::prune_frames, "prune_frames",
+            &OutpostConfig::prune_min_updates, "prune_min_updates",
+            &OutpostConfig::prune_min_elapsed, "prune_min_elapsed",
+            &OutpostConfig::converge_unique_mode, "converge_unique_mode",
+            &OutpostConfig::converge_min_updates, "converge_min_updates",
+            &OutpostConfig::converge_min_elapsed, "converge_min_elapsed",
+            &OutpostConfig::converge_max_cov_xy, "converge_max_cov_xy",
+            &OutpostConfig::converge_max_cov_angle, "converge_max_cov_angle",
+            &OutpostConfig::timeout_correct, "timeout_correct",
+            &OutpostConfig::init_max_error_px, "init_max_error_px",
             // clang-format on
         };
     } outpost_config;
@@ -151,19 +171,8 @@ struct Tracker::Impl {
     }
 
     auto store(std::span<const Armor2d> items) {
-        const auto kWidth  = camera.camera_matrix[0][2] * 2.0;
-        const auto kHeight = camera.camera_matrix[1][2] * 2.0;
-
         for (const auto& item : items) {
             if (item.color == track_color && track_devices.contains(item.genre)) {
-                const auto min_x = std::min({ item.tl.x, item.tr.x, item.bl.x, item.br.x });
-                const auto max_x = std::max({ item.tl.x, item.tr.x, item.bl.x, item.br.x });
-                const auto min_y = std::min({ item.tl.y, item.tr.y, item.bl.y, item.br.y });
-                const auto max_y = std::max({ item.tl.y, item.tr.y, item.bl.y, item.br.y });
-
-                if (min_x < config.image_margin || max_x > kWidth - config.image_margin) continue;
-                if (min_y < config.image_margin || max_y > kHeight - config.image_margin) continue;
-
                 stored.armor2ds.push_back(item);
             }
         }
@@ -259,56 +268,25 @@ struct Tracker::Impl {
             seen[bar.genre].bars.push_back(bar);
         }
 
-        // { // 迭代前哨站 Model
-        //     constexpr auto kId = DeviceId::OUTPOST;
-        //     if (seen.contains(kId)) {
-        //         const auto& armors = seen[kId].armor3ds;
-        //         /// @NOTE:
-        //         ///  前哨站为单装甲板输入(120 度，也只能看到一块)，邻侧灯条的信息
-        //         ///  已经在距离优化那个步骤消费掉了，所以这里不需要传入，有时间这
-        //         ///  里也会换成纯 2d 观测，到时候就完全不需要 Armor3d 了
-        //         if (!armors.empty()) {
-        //             if (outpost == nullptr) {
-        //                 outpost = std::make_unique<OutpostModel>(armors.front());
-        //                 outpost->configure(outpost_config);
-        //             } else {
-        //                 const auto dt = std::chrono::duration<double> {
-        //                     timestamp - outpost_stamp,
-        //                 };
-        //                 outpost->predict(dt.count());
-        //                 outpost->correct(armors.front());
-
-        //                 if (outpost->diverged()) {
-        //                     outpost = nullptr;
-        //                     logging.warn("{} is diverged", get_enum_name(kId));
-        //                 }
-        //             }
-        //             outpost_stamp = timestamp;
-        //         }
-        //     }
-        // }
-
-        { //2d前哨站迭代
+        { // 迭代 UV 前哨站 Model
             constexpr auto kId = DeviceId::OUTPOST;
             if (seen.contains(kId)) {
                 const auto& armors = seen[kId].armor2ds;
-                const auto& bars = seen[kId].bars;
-                /// @NOTE:
-                ///  前哨站为单装甲板输入(120 度，也只能看到一块)，邻侧灯条的信息
-                ///  已经在距离优化那个步骤消费掉了，所以这里不需要传入，现在先
-                ///  只使用模型给出的装甲板的两个灯条观测，后续再添加门禁加入单根灯条
+                const auto& bars   = seen[kId].bars;
                 if (!armors.empty()) {
                     if (outpost == nullptr) {
                         auto model = std::make_unique<Outpost2dModel>(outpost_config);
-                        model->update_camera(std::bit_cast<std::array<double, 9>>(camera.camera_matrix),
-                        camera.distort_coeff);
+                        model->update_camera(
+                            std::bit_cast<std::array<double, 9>>(camera.camera_matrix),
+                            camera.distort_coeff);
                         model->update_transform({
                             .translation = camera.translation,
                             .orientation = camera.orientation,
                         });
-                         if (model->init(armors.front())) {
-                        outpost                 = std::move(model);
-                        logging.info("Init OK with {}", get_enum_name(DeviceId::OUTPOST));
+                        if (model->init(armors)) {
+                            outpost       = std::move(model);
+                            outpost_stamp = timestamp;
+                            logging.info("Init OK with {}", get_enum_name(kId));
                         }
                     } else {
                         const auto dt = std::chrono::duration<double> {
@@ -319,14 +297,15 @@ struct Tracker::Impl {
                             .orientation = camera.orientation,
                         });
                         outpost->predict(dt.count());
-                        outpost->correct(armors.front(),bars);
-                        
+                        outpost->correct(armors, bars);
+
                         if (outpost->diverged()) {
                             outpost = nullptr;
                             logging.warn("{} is diverged", get_enum_name(kId));
+                        } else {
+                            outpost_stamp = timestamp;
                         }
                     }
-                    outpost_stamp = timestamp;
                 }
             }
         }
