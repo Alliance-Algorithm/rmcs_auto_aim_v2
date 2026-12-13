@@ -47,7 +47,6 @@ detector:
 tracker:
   fallback_color: BLUE
   timeout_seconds: 1.5
-  image_margin: 50
 
   robot:
     noise_x: 1e-4
