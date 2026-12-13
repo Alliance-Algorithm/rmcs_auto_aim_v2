@@ -118,6 +118,52 @@ ament_add_gtest(
     ${TEST_DIR}/repeat.cpp
 )
 
+# Outpost Layout
+ament_add_gtest(
+    test_outpost_layout
+    ${TEST_DIR}/outpost_layout.cpp
+    ${RMCS_SRC_DIR}/utility/math/outpost_layout.cpp
+    ${RMCS_SRC_DIR}/utility/math/pinhole.cpp
+    ${RMCS_SRC_DIR}/utility/math/camera.cpp
+)
+target_link_libraries(
+    test_outpost_layout
+    ${OpenCV_LIBRARIES}
+)
+
+# Pinhole & Gated Update
+ament_add_gtest(
+    test_pinhole
+    ${TEST_DIR}/pinhole.cpp
+    ${RMCS_SRC_DIR}/utility/math/outpost_layout.cpp
+    ${RMCS_SRC_DIR}/utility/math/pinhole.cpp
+    ${RMCS_SRC_DIR}/utility/math/camera.cpp
+    ${RMCS_SRC_DIR}/utility/math/reprojection.cpp
+)
+target_link_libraries(
+    test_pinhole
+    ${OpenCV_LIBRARIES}
+)
+
+# Outpost2d 7-Hypothesis Tracker
+ament_add_gtest(
+    test_outpost2d
+    ${TEST_DIR}/outpost2d.cpp
+    ${RMCS_SRC_DIR}/module/tracker/model/outpost2d.cpp
+    ${RMCS_SRC_DIR}/module/tracker/model/outpost2d_branch.cpp
+    ${RMCS_SRC_DIR}/module/tracker/model/outpost2d_seed.cpp
+    ${RMCS_SRC_DIR}/utility/math/outpost_layout.cpp
+    ${RMCS_SRC_DIR}/utility/math/pinhole.cpp
+    ${RMCS_SRC_DIR}/utility/math/camera.cpp
+    ${RMCS_SRC_DIR}/utility/math/reprojection.cpp
+    ${RMCS_SRC_DIR}/utility/math/solve_pnp/pnp_solution.cpp
+    ${RMCS_SRC_DIR}/utility/math/solve_pnp/yaw_optimizer.cpp
+)
+target_link_libraries(
+    test_outpost2d
+    ${OpenCV_LIBRARIES}
+)
+
 # Rune
 # ament_add_gtest(
 #     test_rune
