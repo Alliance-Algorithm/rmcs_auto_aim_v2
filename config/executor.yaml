@@ -128,7 +128,8 @@ auto_aim_component:
       attack_window: 120.0 # degree (total window)
 
       # 对立双板模式总射击窗口；<= 0 表示沿用 attack_window
-      pair_attack_window: 0.0 # degree (total window, <= 0 表示沿用 attack_window)
+      # degree (total window, <= 0 表示沿用 attack_window)
+      pair_attack_window: 0.0
 
       # rad/s，目标角速度超过进入对立双板模式
       pair_angle_speed: 4.5 # rad/s
